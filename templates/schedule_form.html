@@ -9,7 +9,6 @@
   <a class="btn ghost" href="/scans">← К списку</a>
 </div>
 
-{% if targets %}
 <form method="post" action="{{ action }}" class="form-card">
   <input type="hidden" name="csrf" value="{{ csrf }}">
 
@@ -24,7 +23,15 @@
                 data-severity="{{ t.nuclei_severity }}"
                 {{ 'selected' if target_id == t.id }}>{{ t.name }} — {{ t.address }}</option>
         {% endfor %}
+        <option value="__new__" {{ 'selected' if not target_id }}>＋ Новая цель…</option>
       </select>
+    </div>
+    <div class="field" id="new-target-fields" hidden>
+      <label>Новая цель — адрес</label>
+      <input type="text" name="new_address" id="new-address" placeholder="example.com, 10.0.0.5 или 10.0.0.0/24">
+      <div class="hint">Если такая цель уже есть, будет использована существующая.</div>
+      <label>Название (необязательно)</label>
+      <input type="text" name="new_name" id="new-name" placeholder="по умолчанию — адрес">
     </div>
     <div class="field">
       <label>Регулярность, часов</label>
@@ -104,10 +111,21 @@
   });
   zapMode.addEventListener('change', syncZap);
   zapCheck.addEventListener('change', function () { zapCheck.dataset.userTouched = '1'; });
+  const newFields = document.getElementById('new-target-fields');
+  function syncNew() {
+    const isNew = target.value === '__new__';
+    newFields.hidden = !isNew;
+    if (isNew) {
+      ports.value = '1-65535';
+      zapMode.value = 'baseline';
+      severity.value = 'critical,high,medium,low,info';
+      delete zapCheck.dataset.userTouched;
+      syncZap();
+    }
+  }
+  target.addEventListener('change', syncNew);
   syncZap();
+  syncNew();
 })();
 </script>
-{% else %}
-<div class="empty big">Сначала создайте цель. <a href="/targets/new">Новая цель →</a></div>
-{% endif %}
 {% endblock %}

@@ -12,20 +12,24 @@
     <option value="">Все цели</option>
     {% for t in targets %}<option value="{{ t.id }}" {{ 'selected' if f_target == t.id }}>{{ t.name }}</option>{% endfor %}
   </select>
-  <select name="severity">
-    <option value="">Критичность</option>
-    {% for key in ['critical','high','medium','low','info'] %}<option value="{{ key }}" {{ 'selected' if f_severity == key }}>{{ SEVERITY_LABEL[key] }}</option>{% endfor %}
-  </select>
-  <select name="status">
-    <option value="">Статус</option>
-    {% for key in STATUS_ORDER %}<option value="{{ key }}" {{ 'selected' if f_status == key }}>{{ STATUS_LABEL[key] }}</option>{% endfor %}
-  </select>
-  <select name="source">
-    <option value="">Источник</option>
-    <option value="nuclei" {{ 'selected' if f_source == 'nuclei' }}>nuclei</option>
-    <option value="zap" {{ 'selected' if f_source == 'zap' }}>ZAP</option>
-    <option value="brute" {{ 'selected' if f_source == 'brute' }}>слабые пароли</option>
-  </select>
+  <div class="chips">
+    <span class="chips-label">Критичность</span>
+    {% for key in ['critical','high','medium','low','info'] %}
+    <label class="chip"><input type="checkbox" name="severity" value="{{ key }}" {{ 'checked' if key in f_severity }}><span>{{ SEVERITY_LABEL[key] }}</span></label>
+    {% endfor %}
+  </div>
+  <div class="chips">
+    <span class="chips-label">Статус</span>
+    {% for key in STATUS_ORDER %}
+    <label class="chip"><input type="checkbox" name="status" value="{{ key }}" {{ 'checked' if key in f_status }}><span>{{ STATUS_LABEL[key] }}</span></label>
+    {% endfor %}
+  </div>
+  <div class="chips">
+    <span class="chips-label">Источник</span>
+    <label class="chip"><input type="checkbox" name="source" value="nuclei" {{ 'checked' if 'nuclei' in f_source }}><span>nuclei</span></label>
+    <label class="chip"><input type="checkbox" name="source" value="zap" {{ 'checked' if 'zap' in f_source }}><span>ZAP</span></label>
+    <label class="chip"><input type="checkbox" name="source" value="brute" {{ 'checked' if 'brute' in f_source }}><span>слабые пароли</span></label>
+  </div>
   <button class="btn" type="submit">Найти</button>
   {% if qs %}<a class="btn ghost" href="/findings">Сбросить</a>{% endif %}
   <span class="muted small">найдено: {{ total }}</span>

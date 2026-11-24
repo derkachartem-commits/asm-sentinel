@@ -8,7 +8,7 @@ import re
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -28,12 +28,35 @@ STATUS_LABEL = {
     "accepted": "Принятый риск",
 }
 STATUS_ORDER = ["new", "in_progress", "fixed", "false_positive", "accepted"]
+SCAN_STATUS_LABEL = {
+    "queued": "В очереди",
+    "running": "Идёт",
+    "done": "Готово",
+    "failed": "Ошибка",
+    "cancelled": "Остановлен",
+}
+DEFAULT_TARGET_PORTS = "1-65535"
+DEFAULT_TARGET_ZAP = "baseline"
+DEFAULT_TARGET_NUCLEI = "critical,high,medium,low,info"
 SEV_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 SCAN_OPTION_KEYS = ("nmap", "brute", "nuclei", "zap")
 BRUTE_LIST_KEYS = tuple(bruter.DEFAULT_LISTS.keys())
 
 
 PORT_SPEC_RE = re.compile(r"^\d{1,5}(-\d{1,5})?$")
+
+
+def _opt_int(value):
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() else None
+
+
+def _uniq(values):
+    return list(dict.fromkeys(values or []))
+
+
+def _placeholders(values):
+    return ",".join("?" * len(values))
 
 
 def normalize_ports(value):
@@ -74,6 +97,35 @@ def _schedule_interval(form):
         return max(1, int(form.get("interval_hours") or 24))
     except (TypeError, ValueError):
         return 24
+
+
+def _create_target(name, address):
+    """Ищет цель по адресу, иначе создаёт. Возвращает (target_id, created)."""
+    existing = db.query_one("SELECT id FROM targets WHERE address=?", (address,))
+    if existing:
+        return existing["id"], False
+    target_id = db.execute(
+        "INSERT INTO targets (name, address, enabled, interval_hours, scan_ports, zap_mode, nuclei_severity, "
+        "created_at, next_scan_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (name, address, 0, 24, DEFAULT_TARGET_PORTS, DEFAULT_TARGET_ZAP, DEFAULT_TARGET_NUCLEI, db.now(), None),
+    )
+    return target_id, True
+
+
+def _target_from_form(form):
+    """id цели из формы; поддерживает пункт «Новая цель» (target=__new__)."""
+    raw_target = str(form.get("target", "")).strip()
+    if raw_target == "__new__":
+        address = normalize_address(str(form.get("new_address", "")))
+        name = str(form.get("new_name", "")).strip() or address
+        if not address:
+            return None, "Укажите адрес новой цели"
+        target_id, _created = _create_target(name, address)
+        return target_id, None
+    target_id = _opt_int(raw_target)
+    if not target_id or not db.query_one("SELECT id FROM targets WHERE id=?", (target_id,)):
+        return None, "Выберите цель"
+    return target_id, None
 
 app = FastAPI(title="ASM Sentinel", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -116,6 +168,7 @@ templates.env.globals["SEVERITY_LABEL"] = SEVERITY_LABEL
 templates.env.globals["STATUS_LABEL"] = STATUS_LABEL
 templates.env.globals["STATUS_ORDER"] = STATUS_ORDER
 templates.env.globals["SEV_ORDER"] = SEV_ORDER
+templates.env.globals["SCAN_STATUS_LABEL"] = SCAN_STATUS_LABEL
 
 
 @app.on_event("startup")
@@ -250,11 +303,7 @@ async def target_create(request: Request):
     address = normalize_address(str(form.get("address", "")))
     if not name or not address:
         return redirect("/targets/new", "Заполните название и корректный адрес")
-    target_id = db.execute(
-        "INSERT INTO targets (name, address, enabled, interval_hours, scan_ports, zap_mode, nuclei_severity, created_at, next_scan_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
-        (name, address, 0, 24, "1-65535", "baseline", "critical,high,medium,low,info", db.now(), None),
-    )
+    target_id, _created = _create_target(name, address)
     return redirect(f"/targets/{target_id}", "Цель добавлена. Регулярность и параметры сканов — в «Сканированиях»")
 
 
@@ -270,10 +319,19 @@ def target_detail(request: Request, target_id: int):
         (target_id,),
     )
     latest = scans[0]["id"] if scans else None
-    ports = db.query("SELECT * FROM scan_ports WHERE scan_id=? ORDER BY port", (latest,)) if latest else []
+    ports_scan = None
+    ports = []
+    if latest:
+        row = db.query_one(
+            "SELECT scan_id FROM scan_ports WHERE scan_id IN (SELECT id FROM scans WHERE target_id=?) "
+            "ORDER BY scan_id DESC LIMIT 1",
+            (target_id,),
+        )
+        ports_scan = row["scan_id"] if row else latest
+        ports = db.query("SELECT * FROM scan_ports WHERE scan_id=? ORDER BY port", (ports_scan,))
     schedule_count = db.query_one("SELECT COUNT(*) AS c FROM schedules WHERE target_id=?", (target_id,))["c"]
     return render(request, "target_detail.html", target=target, scans=scans, findings=findings, ports=ports,
-                  latest_scan=latest, schedule_count=schedule_count)
+                  latest_scan=latest, ports_scan=ports_scan, schedule_count=schedule_count)
 
 
 @app.get("/targets/{target_id}/edit", response_class=HTMLResponse)
@@ -358,38 +416,42 @@ async def config_save(request: Request):
 # ---------------------------------------------------------------- scans
 
 @app.get("/scans", response_class=HTMLResponse)
-def scans_page(request: Request, target: int | None = None, status: str = "", page: int = 1):
+def scans_page(request: Request, target: str = "", status: list[str] = Query(default=[]), page: int = 1):
     page = max(1, page)
     per = 25
+    target_id = _opt_int(target)
+    statuses = [s for s in _uniq(status) if s in SCAN_STATUS_LABEL]
     where, args = [], []
-    if target:
+    if target_id:
         where.append("s.target_id=?")
-        args.append(target)
-    if status in ("queued", "running", "done", "failed"):
-        where.append("s.status=?")
-        args.append(status)
+        args.append(target_id)
+    if statuses:
+        where.append(f"s.status IN ({_placeholders(statuses)})")
+        args.extend(statuses)
     clause = ("WHERE " + " AND ".join(where)) if where else ""
     total = db.query_one(f"SELECT COUNT(*) AS c FROM scans s {clause}", tuple(args))["c"]
     rows = db.query(
         f"SELECT s.*, t.name AS target_name, t.address FROM scans s JOIN targets t ON t.id=s.target_id {clause} "
         "ORDER BY s.id DESC LIMIT ? OFFSET ?", (*args, per, (page - 1) * per),
     )
-    qs = urllib.parse.urlencode({k: v for k, v in {"target": target or "", "status": status}.items() if v})
+    qs = urllib.parse.urlencode({k: v for k, v in {"target": target_id or "", "status": statuses}.items() if v},
+                                doseq=True)
     targets = db.query("SELECT id, name FROM targets ORDER BY name")
     schedules = db.query(
         "SELECT s.*, t.name AS target_name, t.address FROM schedules s JOIN targets t ON t.id=s.target_id "
         "ORDER BY s.id"
     )
     return render(request, "scans.html", scans=rows, page=page, pages=max(1, (total + per - 1) // per),
-                  total=total, qs=qs, target_id=target, status=status, targets=targets, schedules=schedules)
+                  total=total, qs=qs, target_id=target_id, status=statuses, targets=targets, schedules=schedules)
 
 
 @app.get("/scans/new", response_class=HTMLResponse)
-def scan_new(request: Request, target: int | None = None):
+def scan_new(request: Request, target: str = ""):
     targets = db.query(
         "SELECT id, name, address, scan_ports, zap_mode, nuclei_severity FROM targets ORDER BY name"
     )
-    selected_id = target if any(t["id"] == target for t in targets) else (targets[0]["id"] if targets else None)
+    wanted = _opt_int(target)
+    selected_id = wanted if any(t["id"] == wanted for t in targets) else (targets[0]["id"] if targets else None)
     selected = next((t for t in targets if t["id"] == selected_id), None)
     return render(request, "scan_form.html", targets=targets, target_id=selected_id, selected=selected)
 
@@ -399,10 +461,9 @@ async def scan_create(request: Request):
     form = await request.form()
     if not csrf_ok(request, str(form.get("csrf", ""))):
         return redirect("/scans/new", "Ошибка CSRF, повторите")
-    raw_target = str(form.get("target", ""))
-    target_id = int(raw_target) if raw_target.isdigit() else 0
-    if not db.query_one("SELECT id FROM targets WHERE id=?", (target_id,)):
-        return redirect("/scans/new", "Выберите цель")
+    target_id, err = _target_from_form(form)
+    if err:
+        return redirect("/scans/new", err)
     options = {key: bool(form.get(key)) for key in SCAN_OPTION_KEYS}
     if not any(options.values()):
         return redirect(f"/scans/new?target={target_id}", "Выберите хотя бы один модуль")
@@ -435,8 +496,9 @@ def _schedule_form_context(schedule=None, target=None):
 
 
 @app.get("/schedules/new", response_class=HTMLResponse)
-def schedule_new(request: Request, target: int | None = None):
-    return render(request, "schedule_form.html", action="/schedules/new", **_schedule_form_context(target=target))
+def schedule_new(request: Request, target: str = ""):
+    return render(request, "schedule_form.html", action="/schedules/new",
+                  **_schedule_form_context(target=_opt_int(target)))
 
 
 @app.post("/schedules/new")
@@ -444,10 +506,9 @@ async def schedule_create(request: Request):
     form = await request.form()
     if not csrf_ok(request, str(form.get("csrf", ""))):
         return redirect("/schedules/new", "Ошибка CSRF, повторите")
-    raw_target = str(form.get("target", ""))
-    target_id = int(raw_target) if raw_target.isdigit() else 0
-    if not db.query_one("SELECT id FROM targets WHERE id=?", (target_id,)):
-        return redirect("/schedules/new", "Выберите цель")
+    target_id, err = _target_from_form(form)
+    if err:
+        return redirect("/schedules/new", err)
     options = {key: bool(form.get(key)) for key in SCAN_OPTION_KEYS}
     if not any(options.values()):
         return redirect(f"/schedules/new?target={target_id}", "Выберите хотя бы один модуль")
@@ -534,6 +595,15 @@ def scan_detail(request: Request, scan_id: int):
     return render(request, "scan_detail.html", scan=scan, ports=ports, findings=findings, stats=stats)
 
 
+@app.post("/scans/{scan_id}/stop")
+async def scan_stop(request: Request, scan_id: int):
+    form = await request.form()
+    if not csrf_ok(request, str(form.get("csrf", ""))):
+        return redirect(f"/scans/{scan_id}", "Ошибка CSRF, повторите")
+    ok, message = scanner.cancel(scan_id)
+    return redirect(f"/scans/{scan_id}", message)
+
+
 @app.get("/scans/{scan_id}/log", response_class=PlainTextResponse)
 def scan_log(scan_id: int):
     path = os.path.join(scanner.LOG_DIR, f"scan-{scan_id}.log")
@@ -548,43 +618,55 @@ def scan_log(scan_id: int):
 
 def _findings_query(args):
     where, params = [], []
-    if args.get("target"):
+    target_id = _opt_int(args.get("target"))
+    if target_id:
         where.append("f.target_id=?")
-        params.append(args["target"])
-    if args.get("severity") in SEVERITY_LABEL:
-        where.append("f.severity=?")
-        params.append(args["severity"])
-    if args.get("status") in STATUS_LABEL:
-        where.append("f.status=?")
-        params.append(args["status"])
-    if args.get("source") in ("nuclei", "zap", "brute"):
-        where.append("f.source=?")
-        params.append(args["source"])
-    if args.get("q"):
+        params.append(target_id)
+    severities = [s for s in _uniq(args.get("severity")) if s in SEVERITY_LABEL]
+    if severities:
+        where.append(f"f.severity IN ({_placeholders(severities)})")
+        params.extend(severities)
+    statuses = [s for s in _uniq(args.get("status")) if s in STATUS_LABEL]
+    if statuses:
+        where.append(f"f.status IN ({_placeholders(statuses)})")
+        params.extend(statuses)
+    sources = [s for s in _uniq(args.get("source")) if s in ("nuclei", "zap", "brute")]
+    if sources:
+        where.append(f"f.source IN ({_placeholders(sources)})")
+        params.extend(sources)
+    q = str(args.get("q") or "").strip()
+    if q:
         where.append("(f.name LIKE ? OR f.url LIKE ? OR f.host LIKE ? OR f.cve LIKE ? OR f.template_id LIKE ?)")
-        like = f"%{args['q']}%"
+        like = f"%{q}%"
         params.extend([like] * 5)
     return ("WHERE " + " AND ".join(where)) if where else "", params
 
 
 @app.get("/findings", response_class=HTMLResponse)
-def findings_page(request: Request, target: int | None = None, severity: str = "", status: str = "",
-                  source: str = "", q: str = "", page: int = 1):
+def findings_page(request: Request, target: str = "", severity: list[str] = Query(default=[]),
+                  status: list[str] = Query(default=[]), source: list[str] = Query(default=[]),
+                  q: str = "", page: int = 1):
     page = max(1, page)
     per = 50
-    clause, params = _findings_query({"target": target, "severity": severity, "status": status, "source": source, "q": q})
+    target_id = _opt_int(target)
+    severities = _uniq(severity)
+    statuses = _uniq(status)
+    sources = _uniq(source)
+    clause, params = _findings_query({"target": target_id, "severity": severities, "status": statuses,
+                                      "source": sources, "q": q})
     total = db.query_one(f"SELECT COUNT(*) AS c FROM findings f {clause}", tuple(params))["c"]
     rows = db.query(
         f"SELECT f.*, t.name AS target_name FROM findings f JOIN targets t ON t.id=f.target_id {clause} "
         "ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, "
         "f.last_seen DESC LIMIT ? OFFSET ?", (*params, per, (page - 1) * per),
     )
-    qs = urllib.parse.urlencode({k: v for k, v in {"target": target or "", "severity": severity, "status": status,
-                                                    "source": source, "q": q}.items() if v})
+    qs = urllib.parse.urlencode({k: v for k, v in {"target": target_id or "", "severity": severities,
+                                                    "status": statuses, "source": sources, "q": q}.items() if v},
+                                doseq=True)
     targets = db.query("SELECT id, name FROM targets ORDER BY name")
     return render(request, "findings.html", findings=rows, page=page, pages=max(1, (total + per - 1) // per),
-                  total=total, qs=qs, targets=targets, f_target=target, f_severity=severity,
-                  f_status=status, f_source=source, f_q=q)
+                  total=total, qs=qs, targets=targets, f_target=target_id, f_severity=severities,
+                  f_status=statuses, f_source=sources, f_q=q)
 
 
 @app.get("/findings/{finding_id}", response_class=HTMLResponse)
@@ -645,8 +727,10 @@ async def findings_bulk(request: Request):
 
 
 @app.get("/export/findings.csv")
-def export_csv(target: int | None = None, severity: str = "", status: str = "", source: str = "", q: str = ""):
-    clause, params = _findings_query({"target": target, "severity": severity, "status": status, "source": source, "q": q})
+def export_csv(target: str = "", severity: list[str] = Query(default=[]), status: list[str] = Query(default=[]),
+               source: list[str] = Query(default=[]), q: str = ""):
+    clause, params = _findings_query({"target": _opt_int(target), "severity": _uniq(severity),
+                                      "status": _uniq(status), "source": _uniq(source), "q": q})
     rows = db.query(
         f"SELECT f.*, t.name AS target_name FROM findings f JOIN targets t ON t.id=f.target_id {clause} "
         "ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, f.last_seen DESC",

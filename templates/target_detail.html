@@ -25,7 +25,7 @@
   <div id="active-list"></div>
 </div>
 
-<h2>Открытые порты {% if latest_scan %}<span class="muted small">скан #{{ latest_scan }}</span>{% endif %}</h2>
+<h2>Открытые порты {% if ports_scan %}<span class="muted small">скан #{{ ports_scan }}{% if latest_scan and ports_scan != latest_scan %} · последний скан #{{ latest_scan }} без портов{% endif %}</span>{% endif %}</h2>
 {% if ports %}
 <table class="table compact">
   <thead><tr><th>Порт</th><th>Сервис</th><th>Версия</th><th>HTTP</th><th>Заголовок</th></tr></thead>
@@ -42,7 +42,7 @@
   </tbody>
 </table>
 {% else %}
-<div class="empty">Порты ещё не собраны.</div>
+<div class="empty">Порты ещё не собраны — ни в одном скане этой цели нет данных.</div>
 {% endif %}
 
 <h2>Уязвимости</h2>

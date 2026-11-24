@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import threading
@@ -52,22 +53,110 @@ def _log(path, message):
         f.write(line + "\n")
 
 
+class ScanCancelled(Exception):
+    """Скан остановлен пользователем."""
+
+
+_state = threading.local()
+_cancel_lock = threading.Lock()
+_cancelled = set()
+_procs = {}
+
+
+def _current_scan():
+    return getattr(_state, "scan_id", None)
+
+
+def is_cancelled(scan_id=None):
+    sid = scan_id if scan_id is not None else _current_scan()
+    if sid is None:
+        return False
+    with _cancel_lock:
+        return sid in _cancelled
+
+
+def _check_cancel(scan_id=None, log_path=None):
+    if is_cancelled(scan_id):
+        if log_path:
+            _log(log_path, "!! cancelled by user")
+        raise ScanCancelled()
+
+
+def _terminate(proc):
+    """SIGTERM группе процессов, через 5 с — SIGKILL."""
+    if proc is None or proc.poll() is not None:
+        return
+
+    def _killer():
+        try:
+            pgid = os.getpgid(proc.pid)
+        except Exception:
+            pgid = None
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except Exception:
+            pass
+        time.sleep(5)
+        if proc.poll() is None:
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except Exception:
+                pass
+
+    threading.Thread(target=_killer, name="asm-cancel", daemon=True).start()
+
+
+def request_cancel(scan_id):
+    with _cancel_lock:
+        _cancelled.add(scan_id)
+        proc = _procs.get(scan_id)
+    _terminate(proc)
+
+
 def _run(cmd, log_path, timeout):
     _log(log_path, "$ " + " ".join(cmd))
     started = time.time()
+    sid = _current_scan()
+    if is_cancelled(sid):
+        _check_cancel(sid, log_path)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _log(log_path, f"!! timeout after {timeout}s")
-        return None, None, None
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
     except Exception as exc:
         _log(log_path, f"!! failed to start: {exc}")
         return None, None, None
-    if proc.stderr.strip():
-        tail = "\n".join(proc.stderr.strip().splitlines()[-40:])
+    if sid is not None:
+        with _cancel_lock:
+            _procs[sid] = proc
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate()
+            _log(log_path, f"!! timeout after {timeout}s")
+            return None, None, None
+    finally:
+        if sid is not None:
+            with _cancel_lock:
+                _procs.pop(sid, None)
+    if is_cancelled(sid):
+        _check_cancel(sid, log_path)
+    if (stderr or "").strip():
+        tail = "\n".join(stderr.strip().splitlines()[-40:])
         _log(log_path, "stderr:\n" + tail)
     _log(log_path, f"exit={proc.returncode} duration={int(time.time() - started)}s")
-    return proc.stdout, proc.stderr, proc.returncode
+    return stdout, stderr, proc.returncode
 
 
 def _nmap_failed(stderr):
@@ -147,6 +236,7 @@ def nmap_services(address, ports, log_path):
     results = []
     ordered = sorted(ports)
     for i in range(0, len(ordered), SERVICE_CHUNK):
+        _check_cancel(log_path=log_path)
         chunk = ordered[i:i + SERVICE_CHUNK]
         port_arg = ",".join(str(p) for p in chunk)
         cmd = ["nmap", "-Pn", "-n", "-sV", "--version-light", "--version-intensity", "2",
@@ -326,6 +416,9 @@ def _zap_request(port, key, path, params=None, timeout=30):
 def _zap_wait(port, key, path, field, target, timeout, log_path, interval=3):
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if is_cancelled():
+            _log(log_path, "!! cancelled while waiting ZAP")
+            return False
         try:
             data = _zap_request(port, key, path, timeout=20)
             value = data.get(field)
@@ -359,12 +452,20 @@ def run_zap_urls(urls, mode, scan_id, log_path):
            "-config", "api.addrs.addr.name=.*", "-config", "api.addrs.addr.regex=true",
            "-newsession", session_path]
     _log(log_path, "$ " + " ".join(cmd))
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+                            start_new_session=True)
+    sid = _current_scan()
+    if sid is not None:
+        with _cancel_lock:
+            _procs[sid] = proc
     findings = []
     try:
         ready = False
         deadline = time.time() + int(os.environ.get("ASM_ZAP_START_TIMEOUT", "480"))
         while time.time() < deadline:
+            if is_cancelled():
+                _log(log_path, "!! cancelled while starting ZAP")
+                return findings
             if proc.poll() is not None:
                 _log(log_path, f"!! ZAP exited with code {proc.returncode}")
                 return []
@@ -380,6 +481,9 @@ def run_zap_urls(urls, mode, scan_id, log_path):
         _log(log_path, f"ZAP started on 127.0.0.1:{port}")
 
         for url in urls:
+            if is_cancelled():
+                _log(log_path, "!! cancelled before next ZAP url")
+                break
             _log(log_path, f"ZAP spider: {url}")
             try:
                 _zap_request(port, key, "/JSON/spider/action/scan/", {"url": url, "recurse": "true"})
@@ -402,6 +506,9 @@ def run_zap_urls(urls, mode, scan_id, log_path):
             except Exception as exc:
                 _log(log_path, f"!! ZAP alerts error: {exc}")
     finally:
+        if sid is not None:
+            with _cancel_lock:
+                _procs.pop(sid, None)
         try:
             _zap_request(port, key, "/JSON/core/action/shutdown/", timeout=10)
         except Exception:
@@ -504,6 +611,10 @@ def upsert_finding(target_id, scan_id, item):
 def _set_scan(scan_id, **fields):
     if not fields:
         return
+    if fields.get("status") != "cancelled":
+        row = db.query_one("SELECT status FROM scans WHERE id=?", (scan_id,))
+        if row and row["status"] == "cancelled":
+            return
     cols = ", ".join(f"{k}=?" for k in fields)
     db.execute(f"UPDATE scans SET {cols} WHERE id=?", (*fields.values(), scan_id))
 
@@ -597,7 +708,29 @@ def _run_brute(scan, ports, log_path):
     return findings
 
 
+def cancel(scan_id):
+    row = db.query_one("SELECT status FROM scans WHERE id=?", (scan_id,))
+    if not row:
+        return False, "Скан не найден"
+    if row["status"] not in ("queued", "running"):
+        return False, "Скан уже завершён"
+    request_cancel(scan_id)
+    _set_scan(scan_id, status="cancelled", stage="Остановлено пользователем",
+              finished_at=db.now(), error="Остановлено пользователем")
+    return True, "Сканирование остановлено"
+
+
 def run_pipeline(scan_id):
+    _state.scan_id = scan_id
+    try:
+        _run_pipeline(scan_id)
+    finally:
+        _state.scan_id = None
+        with _cancel_lock:
+            _cancelled.discard(scan_id)
+
+
+def _run_pipeline(scan_id):
     _ensure_dirs()
     log_path = os.path.join(LOG_DIR, f"scan-{scan_id}.log")
     scan = db.query_one(
@@ -619,6 +752,7 @@ def run_pipeline(scan_id):
     stats = {"open_ports": 0, "web_urls": 0, "nuclei": 0, "brute": 0, "zap": 0, "findings": 0, "hosts": 0,
              "options": options}
     try:
+        _check_cancel(scan_id, log_path)
         ports = []
         urls = []
         if options["nmap"]:
@@ -680,6 +814,7 @@ def run_pipeline(scan_id):
         stats["web_urls"] = len(urls)
         _log(log_path, f"web urls: {urls}")
 
+        _check_cancel(scan_id, log_path)
         nuclei_findings = []
         if options["nuclei"]:
             _set_scan(scan_id, stage="Сканирование уязвимостей (nuclei)", progress=50)
@@ -688,6 +823,7 @@ def run_pipeline(scan_id):
         else:
             _log(log_path, "nuclei отключён в опциях скана")
 
+        _check_cancel(scan_id, log_path)
         brute_findings = []
         if options["brute"]:
             _set_scan(scan_id, stage="Проверка слабых паролей", progress=65)
@@ -696,6 +832,7 @@ def run_pipeline(scan_id):
         else:
             _log(log_path, "проверка слабых паролей отключена в опциях скана")
 
+        _check_cancel(scan_id, log_path)
         zap_findings = []
         if options["zap"] and scan["zap_mode"] in ("baseline", "full") and urls:
             limit = int(os.environ.get("ASM_ZAP_MAX_URLS", "5"))
@@ -706,6 +843,7 @@ def run_pipeline(scan_id):
         stats["zap"] = len(zap_findings)
 
         _set_scan(scan_id, stage="Сохранение результатов", progress=90)
+        _check_cancel(scan_id, log_path)
         seen = set()
         for item in nuclei_findings + brute_findings + zap_findings:
             fp_key = (item["source"], item.get("template_id"), item.get("url"))
@@ -719,6 +857,11 @@ def run_pipeline(scan_id):
                   stats=json.dumps(stats, ensure_ascii=False))
         db.execute("UPDATE targets SET last_scan_at=? WHERE id=?", (db.now(), target_id))
         _log(log_path, f"=== done: {stats} ===")
+    except ScanCancelled:
+        _log(log_path, "!! cancelled by user")
+        _set_scan(scan_id, status="cancelled", stage="Остановлено пользователем",
+                  finished_at=db.now(), error="Остановлено пользователем")
+        db.execute("UPDATE targets SET last_scan_at=? WHERE id=?", (db.now(), target_id))
     except Exception as exc:
         tb = traceback.format_exc()
         _log(log_path, "!! pipeline failed:\n" + tb)
@@ -774,6 +917,9 @@ def _worker():
         except Exception:
             continue
         try:
+            row = db.query_one("SELECT status FROM scans WHERE id=?", (scan_id,))
+            if not row or row["status"] != "queued":
+                continue
             run_pipeline(scan_id)
         except Exception:
             traceback.print_exc()
