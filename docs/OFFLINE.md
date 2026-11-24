@@ -1,6 +1,6 @@
 # Офлайн-установка ASM Sentinel
 
-Версия: **1.1.0**
+Версия: **1.2.0**
 
 В репозитории уже лежат Python-зависимости для офлайн-установки:
 
@@ -139,8 +139,8 @@ ASM_ZAP_HOME=/opt/ZAP_2.17.0
 ## Установка из скачанного репозитория
 
 ```bash
-tar xzf asm-sentinel-1.1.0.tar.gz
-cd asm-sentinel-1.1.0
+tar xzf asm-sentinel-1.2.0.tar.gz
+cd asm-sentinel-1.2.0
 
 # вариант 1: сервис от пользователя asm
 sudo ./install-offline.sh
