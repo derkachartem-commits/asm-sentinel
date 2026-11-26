@@ -277,3 +277,21 @@ sudo ./install-offline.sh --root
 ## Лицензия
 
 [MIT](LICENSE)
+
+## Нативный HTTPS (без nginx)
+
+По умолчанию приложение слушает plain HTTP и рассчитано на терминацию TLS в nginx.
+Если nginx нет, включи встроенный TLS через переменные окружения:
+
+```bash
+ASM_PORT=8443
+ASM_SSL_CERT=/etc/letsencrypt/live/<domain>/fullchain.pem
+ASM_SSL_KEY=/etc/letsencrypt/live/<domain>/privkey.pem
+```
+
+Переменные кладутся в `/etc/asm-sentinel.env` (см. `deploy/asm-sentinel.env.example`),
+сервис перезапускается. Если хотя бы одна из двух переменных пуста — сервер работает по HTTP,
+как раньше.
+
+Сертификат можно получить certbot'ом в standalone-режиме (порт 80 свободен) или использовать
+уже существующий. После renew сервис нужно перезапустить — nginx-вариант этого не требует.
